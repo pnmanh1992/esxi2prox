@@ -6,7 +6,11 @@ import ctypes
 from pathlib import Path
 from typing import Optional
 
-from esxi2prox.dataplane.preflight import DEFAULT_VDDK_PATHS
+DEFAULT_VDDK_PATHS = [
+    "/usr/lib/vmware-vix-disklib/lib64/libvixDiskLib.so",
+    "/opt/vmware-vix-disklib/lib64/libvixDiskLib.so",
+    "/usr/local/lib/vmware-vix-disklib/lib64/libvixDiskLib.so",
+]
 
 
 SECTOR_SIZE = 512
