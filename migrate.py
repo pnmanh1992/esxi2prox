@@ -6,7 +6,8 @@ import argparse
 import getpass
 import os
 import sys
-from typing import List, Optional
+import time
+from typing import Dict, List, Optional
 
 from esxi2prox.cleanup.manager import CleanupManager
 from esxi2prox.cleanup.models import CleanupMode, CleanupPlan, CleanupScope
@@ -25,6 +26,17 @@ def _format_bytes(num_bytes: int) -> str:
             return f"{value:.2f} {unit}"
         value /= 1024.0
     return f"{value:.2f} PiB"
+
+
+def _format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    hours, rem = divmod(secs, 3600)
+    minutes, s = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours:02d}h:{minutes:02d}m:{s:02d}s"
+    if minutes > 0:
+        return f"{minutes:02d}m:{s:02d}s"
+    return f"{s}s"
 
 
 def _collect_esxi_creds(args: argparse.Namespace) -> ESXiCredentials:
@@ -164,16 +176,35 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     pve_creds = _collect_proxmox_creds(args)
     orch = MigrationOrchestrator(esxi_creds=esxi_creds, proxmox_creds=pve_creds)
 
+    start_time = time.monotonic()
+    disk_start_times: Dict[int, float] = {}
+    disk_start_bytes: Dict[int, int] = {}
+    completed_disks: set[int] = set()
+
     def _on_progress(prog: TransferProgress) -> None:
+        now = time.monotonic()
+        if prog.disk_key not in disk_start_times:
+            disk_start_times[prog.disk_key] = now
+            disk_start_bytes[prog.disk_key] = prog.bytes_transferred
+
+        elapsed = max(0.001, now - disk_start_times[prog.disk_key])
+        delta_bytes = max(0, prog.bytes_transferred - disk_start_bytes[prog.disk_key])
+        speed_bps = delta_bytes / elapsed
+        speed_mibs = speed_bps / (1024 * 1024)
+
         pct = (prog.bytes_transferred / prog.total_bytes * 100.0) if prog.total_bytes else 100.0
         copied_str = _format_bytes(prog.bytes_transferred)
         total_str = _format_bytes(prog.total_bytes)
-        print(
-            f"[{prog.job_id}] disk={prog.disk_key} {pct:5.1f}% | "
-            f"{copied_str} / {total_str} "
-            f"(extents {prog.completed_extents}/{prog.total_extents})",
-            flush=True,
+
+        line = (
+            f"\r\033[K[{prog.job_id}] disk={prog.disk_key} {pct:5.1f}% | "
+            f"{copied_str} / {total_str} | {speed_mibs:.2f} MiB/s "
+            f"(extents {prog.completed_extents}/{prog.total_extents})"
         )
+        print(line, end="", flush=True)
+        if prog.state == "completed" and prog.disk_key not in completed_disks:
+            completed_disks.add(prog.disk_key)
+            print(flush=True)
 
     state = orch.run_migration(
         source_vm_name=args.vm_name,
@@ -184,7 +215,21 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         confirm_callback=None if args.yes else _confirm_migration,
         progress_callback=_on_progress,
     )
-    print(f"\nMigration {state.job_id} completed (status={state.status}).")
+
+    total_elapsed = max(0.001, time.monotonic() - start_time)
+    total_bytes = sum(p.bytes_transferred for p in state.progress.values())
+    total_mismatches = sum(p.checksum_mismatches for p in state.progress.values())
+    avg_bps = total_bytes / total_elapsed
+    avg_mibs = avg_bps / (1024 * 1024)
+    avg_mbps = (avg_bps * 8) / 1_000_000
+
+    print(f"\n=== Migration Summary ({state.job_id}) ===")
+    print(f"  Status           : {state.status}")
+    print(f"  Source -> Target : {state.source_vm_name} -> {state.target_vm_name} (vmid={state.target_vmid}@{state.target_node})")
+    print(f"  Data Transferred : {_format_bytes(total_bytes)} ({len(state.disks)} disk(s))")
+    print(f"  Elapsed Time     : {_format_duration(total_elapsed)} ({total_elapsed:.1f}s)")
+    print(f"  Average Speed    : {avg_mibs:.2f} MiB/s ({avg_mbps:.1f} Mbps)")
+    print(f"  Checksum Errors  : {total_mismatches}")
     return 0
 
 
