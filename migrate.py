@@ -223,16 +223,22 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             completed_phases.add(key)
             print(flush=True)
 
+    warm_flag: Optional[bool] = None
+    if args.warm_cutover:
+        warm_flag = True
+    elif args.no_warm_cutover:
+        warm_flag = False
+
     state = orch.run_migration(
         source_vm_name=args.vm_name,
         target_storage=args.target_storage,
         target_vm_name=args.target_name,
         target_vmid=args.target_vmid,
         vddk_libdir=args.vddk_libdir,
-        warm_cutover=args.warm_cutover,
+        warm_cutover=warm_flag,
         auto_cleanup_snapshot=not args.keep_snapshot,
         confirm_callback=None if args.yes else _confirm_migration,
-        cutover_confirm_callback=_confirm_cutover if args.warm_cutover else None,
+        cutover_confirm_callback=_confirm_cutover,
         progress_callback=_on_progress,
     )
 
@@ -328,10 +334,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_mig.add_argument("--target-name", default=None, help="Target Proxmox VM name")
     p_mig.add_argument("--target-vmid", type=int, default=None, help="Target Proxmox VMID")
     p_mig.add_argument("--vddk-libdir", default=None)
-    p_mig.add_argument(
+    cutover_group = p_mig.add_mutually_exclusive_group()
+    cutover_group.add_argument(
         "--warm-cutover",
         action="store_true",
-        help="3-phase live migration: pre-copy -> wait for source power-off -> CBT cutoff",
+        help="Force 3-phase live migration (auto-enabled when source VM is powered on)",
+    )
+    cutover_group.add_argument(
+        "--no-warm-cutover",
+        action="store_true",
+        help="Disable auto warm-cutover and run a single-pass copy",
     )
     p_mig.add_argument(
         "--keep-snapshot",

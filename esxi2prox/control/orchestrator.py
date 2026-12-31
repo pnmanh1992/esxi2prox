@@ -137,7 +137,7 @@ class MigrationOrchestrator:
         target_vmid: Optional[int] = None,
         vddk_libdir: Optional[str] = None,
         previous_change_ids: Optional[Dict[int, str]] = None,
-        warm_cutover: bool = False,
+        warm_cutover: Optional[bool] = None,
         auto_cleanup_snapshot: bool = True,
         confirm_callback: Optional[Callable[[MigrationJobState, PreflightResult], bool]] = None,
         cutover_confirm_callback: Optional[Callable[[MigrationJobState, Callable[[], bool]], bool]] = None,
@@ -175,6 +175,8 @@ class MigrationOrchestrator:
                 if preflight.recommended_backend == TransferBackend.VDDK.value
                 else TransferBackend.HTTP_NFC
             )
+            if warm_cutover is None:
+                warm_cutover = (backend == TransferBackend.VDDK) and vmw.is_vm_powered_on(vm)
             if warm_cutover and backend != TransferBackend.VDDK:
                 raise RuntimeError(
                     "Warm cutover (CBT incremental) requires VDDK backend on the Proxmox Data Plane"
