@@ -1,0 +1,199 @@
+"""Proxmox-side Data Plane worker.
+
+Reads VMDK blocks directly from ESXi via VDDK/NBDSSL and writes directly to
+Proxmox storage. Supports resumable checkpoints, CBT incremental extents,
+and per-extent SHA-256 integrity verification.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any, Dict, List, Optional
+
+from esxi2prox.dataplane.nfc_reader import HttpNfcReader
+from esxi2prox.dataplane.proxmox_writer import ProxmoxStorageWriter
+from esxi2prox.dataplane.vddk_reader import SECTOR_SIZE, VDDKReader
+from esxi2prox.models import DiskMigrationSpec, TransferBackend, TransferProgress, utc_now_iso
+
+
+DEFAULT_CHECKPOINT_DIR = Path("/var/lib/esxi2prox/checkpoints")
+
+
+class CheckpointStore:
+    """Persistent checkpoint per (job_id, disk_key) for resumable transfers."""
+
+    def __init__(self, base_dir: Optional[Path] = None) -> None:
+        self.base_dir = Path(base_dir) if base_dir else DEFAULT_CHECKPOINT_DIR
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+
+    def path_for(self, job_id: str, disk_key: int) -> Path:
+        safe_job = os.path.basename(job_id)
+        return self.base_dir / f"{safe_job}-disk-{disk_key}.json"
+
+    def load(self, job_id: str, disk_key: int) -> Dict[str, Any]:
+        p = self.path_for(job_id, disk_key)
+        if not p.exists():
+            return {"completed_indices": [], "last_verified_offset": 0, "bytes_transferred": 0}
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    def save(self, job_id: str, disk_key: int, data: Dict[str, Any]) -> None:
+        p = self.path_for(job_id, disk_key)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, p)
+
+
+def _emit(msg_type: str, data: Any) -> None:
+    print(json.dumps({"type": msg_type, "data": data}), flush=True)
+
+
+def validate_extent_bounds(offset: int, length: int, disk_size: int) -> None:
+    if offset < 0 or length <= 0:
+        raise ValueError(f"Invalid extent offset={offset}, length={length}")
+    if offset + length > disk_size:
+        raise ValueError(
+            f"Extent [{offset}, {offset + length}) exceeds disk size {disk_size}"
+        )
+    if offset % SECTOR_SIZE != 0 or length % SECTOR_SIZE != 0:
+        raise ValueError(f"Extent ({offset}, {length}) is not 512-byte sector aligned")
+
+
+def transfer_disk(
+    job_id: str,
+    spec: DiskMigrationSpec,
+    reader: Any,
+    writer: ProxmoxStorageWriter,
+    checkpoints: CheckpointStore,
+    resume: bool = True,
+) -> TransferProgress:
+    """Stream all extents for a single disk directly from ESXi to Proxmox."""
+    ckpt = (
+        checkpoints.load(job_id, spec.disk_key)
+        if resume
+        else {"completed_indices": [], "last_verified_offset": 0, "bytes_transferred": 0}
+    )
+    completed_set = set(ckpt.get("completed_indices", []))
+    bytes_transferred = int(ckpt.get("bytes_transferred", 0))
+    last_verified_offset = int(ckpt.get("last_verified_offset", 0))
+    total_extents = len(spec.extents)
+    total_bytes = sum(e.length for e in spec.extents)
+
+    reader.open(spec.vmdk_path)
+    try:
+        with writer:
+            for idx, extent in enumerate(spec.extents):
+                validate_extent_bounds(extent.offset, extent.length, spec.size_bytes)
+                if idx in completed_set:
+                    continue
+
+                data = reader.read_extent(extent.offset, extent.length)
+                if len(data) != extent.length:
+                    raise IOError(
+                        f"Read length mismatch: expected {extent.length}, got {len(data)}"
+                    )
+                digest = hashlib.sha256(data).hexdigest()
+                if extent.checksum_sha256 and digest != extent.checksum_sha256:
+                    raise IOError(
+                        f"Source checksum mismatch at offset {extent.offset}"
+                    )
+
+                writer.write_and_verify(extent.offset, data, expected_sha256=digest)
+
+                completed_set.add(idx)
+                bytes_transferred += extent.length
+                last_verified_offset = max(
+                    last_verified_offset, extent.offset + extent.length
+                )
+                checkpoints.save(
+                    job_id,
+                    spec.disk_key,
+                    {
+                        "completed_indices": sorted(completed_set),
+                        "last_verified_offset": last_verified_offset,
+                        "bytes_transferred": bytes_transferred,
+                        "updated_at": utc_now_iso(),
+                    },
+                )
+
+                prog = TransferProgress(
+                    job_id=job_id,
+                    disk_key=spec.disk_key,
+                    bytes_transferred=bytes_transferred,
+                    total_bytes=total_bytes,
+                    completed_extents=len(completed_set),
+                    total_extents=total_extents,
+                    last_verified_offset=last_verified_offset,
+                    state="completed" if len(completed_set) == total_extents else "running",
+                )
+                _emit("progress", prog.to_dict())
+    finally:
+        reader.close()
+
+    return TransferProgress(
+        job_id=job_id,
+        disk_key=spec.disk_key,
+        bytes_transferred=bytes_transferred,
+        total_bytes=total_bytes,
+        completed_extents=len(completed_set),
+        total_extents=total_extents,
+        last_verified_offset=last_verified_offset,
+        state="completed",
+    )
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Proxmox Data Plane transfer worker")
+    parser.add_argument("--stdin-config", action="store_true", required=True)
+    args = parser.parse_args(argv)
+
+    if args.stdin_config:
+        cfg = json.loads(sys.stdin.read())
+    else:
+        raise SystemExit("--stdin-config is required")
+
+    job_id = cfg["job_id"]
+    esxi = cfg["esxi"]
+    resume = bool(cfg.get("resume", True))
+    checkpoints = CheckpointStore()
+
+    try:
+        for d in cfg["disks"]:
+            spec = DiskMigrationSpec.from_dict(d)
+            if not spec.target_volume_id:
+                raise ValueError(f"Missing target_volume_id for disk {spec.disk_key}")
+            if spec.backend == TransferBackend.VDDK:
+                reader: Any = VDDKReader(
+                    esxi_host=esxi["host"],
+                    esxi_port=int(esxi.get("port", 443)),
+                    username=esxi["username"],
+                    password=esxi["password"],
+                    thumbprint=esxi["thumbprint"],
+                    vm_moref=cfg["vm_moref"],
+                    snapshot_moref=cfg["snapshot_moref"],
+                    vddk_libdir=cfg.get("vddk_libdir"),
+                )
+            else:
+                if not spec.nfc_url:
+                    raise ValueError(f"Missing nfc_url for http_nfc transfer on disk {spec.disk_key}")
+                reader = HttpNfcReader(
+                    nfc_url=spec.nfc_url,
+                    thumbprint=esxi.get("thumbprint"),
+                )
+            writer = ProxmoxStorageWriter(
+                volume_id=spec.target_volume_id,
+                device_path=spec.target_device_path,
+            )
+            transfer_disk(job_id, spec, reader, writer, checkpoints, resume=resume)
+        return 0
+    except Exception as exc:
+        print(json.dumps({"type": "error", "message": str(exc)}), flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

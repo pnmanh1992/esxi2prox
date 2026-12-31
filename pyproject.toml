@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "esxi2prox"
+version = "0.2.0"
+description = "Direct ESXi-to-Proxmox VM migration with separated Control Plane and Data Plane"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyvmomi>=8.0.0",
+    "proxmoxer>=2.0.1",
+    "requests>=2.31.0",
+    "paramiko>=3.4.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+esxi2prox = "migrate:main"

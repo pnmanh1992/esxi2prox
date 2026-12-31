@@ -1,0 +1,12 @@
+services:
+  esxi2prox:
+    build: .
+    image: esxi2prox:latest
+    network_mode: host
+    stdin_open: true
+    tty: true
+    volumes:
+      - esxi2prox_state:/root/.esxi2prox
+
+volumes:
+  esxi2prox_state:
