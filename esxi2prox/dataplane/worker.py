@@ -8,6 +8,7 @@ and per-extent SHA-256 integrity verification.
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import hashlib
 import json
 import os
@@ -154,6 +155,7 @@ def transfer_disk(
 
 
 def main(argv: Optional[List[str]] = None) -> int:
+    faulthandler.enable()
     parser = argparse.ArgumentParser(description="Proxmox Data Plane transfer worker")
     parser.add_argument("--stdin-config", action="store_true", required=True)
     args = parser.parse_args(argv)

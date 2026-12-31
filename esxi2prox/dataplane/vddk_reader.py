@@ -20,6 +20,7 @@ class _VixDiskLibConnectParams(ctypes.Structure):
         ("credType", ctypes.c_int),
         ("userName", ctypes.c_char_p),
         ("password", ctypes.c_char_p),
+        ("_creds_reserved", ctypes.c_void_p),  # union padding for sessionId.key
         ("port", ctypes.c_uint32),
         ("nfcHostPort", ctypes.c_uint32),
         ("thumbPrint", ctypes.c_char_p),
