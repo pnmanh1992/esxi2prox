@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
+import time
 
 from esxi2prox.models import ProxmoxCredentials
 
@@ -53,6 +54,26 @@ class ProxmoxClient:
         target_node = node or self.creds.node
         return dict(api.nodes(target_node).qemu(vmid).config.get())
 
+    def _wait_for_task(
+        self, upid: Any, node: Optional[str] = None, timeout: float = 120.0
+    ) -> None:
+        if not isinstance(upid, str) or not upid.startswith("UPID:"):
+            return
+        api = self._require_api()
+        target_node = node or self.creds.node
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status = api.nodes(target_node).tasks(upid).status.get()
+            if status.get("status") == "stopped":
+                exit_status = status.get("exitstatus")
+                if exit_status != "OK":
+                    raise RuntimeError(
+                        f"Proxmox task {upid} failed: {exit_status}"
+                    )
+                return
+            time.sleep(0.5)
+        raise TimeoutError(f"Timed out waiting for Proxmox task {upid}")
+
     def create_target_vm(
         self,
         vmid: int,
@@ -66,7 +87,7 @@ class ProxmoxClient:
         target_node = node or self.creds.node
         tag = f"esxi2prox-job-{job_id}"
         description = f"esxi2prox_job_id={job_id};status=migrating"
-        api.nodes(target_node).qemu.post(
+        upid = api.nodes(target_node).qemu.post(
             vmid=vmid,
             name=name,
             memory=memory_mb,
@@ -76,6 +97,7 @@ class ProxmoxClient:
             tags=tag,
             description=description,
         )
+        self._wait_for_task(upid, target_node)
 
     def allocate_disk(
         self,
@@ -89,9 +111,10 @@ class ProxmoxClient:
         api = self._require_api()
         target_node = node or self.creds.node
         size_gb = max(1, (size_bytes + (1024**3 - 1)) // (1024**3))
-        api.nodes(target_node).qemu(vmid).config.put(
-            **{slot: f"{storage}:{size_gb},format=raw"}
+        upid = api.nodes(target_node).qemu(vmid).config.put(
+            **{slot: f"{storage}:{size_gb}"}
         )
+        self._wait_for_task(upid, target_node)
         cfg = self.get_vm_config(vmid, target_node)
         disk_val = str(cfg.get(slot, ""))
         volume_id = disk_val.split(",")[0]
@@ -116,10 +139,11 @@ class ProxmoxClient:
     ) -> None:
         api = self._require_api()
         target_node = node or self.creds.node
-        api.nodes(target_node).qemu(vmid).delete(
+        upid = api.nodes(target_node).qemu(vmid).delete(
             purge=1 if purge else 0,
             **{"destroy-unreferenced-disks": 1},
         )
+        self._wait_for_task(upid, target_node)
 
     def delete_volume(
         self, storage: str, volume_id: str, node: Optional[str] = None
