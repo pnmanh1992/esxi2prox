@@ -15,6 +15,7 @@ import shutil
 import ssl
 import subprocess
 from typing import List, Optional, Tuple
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -54,7 +55,8 @@ class ESXiDatastoreClient:
     def build_url(self, ds_name: str, rel_path: str) -> str:
         encoded_path = urllib.parse.quote(rel_path.lstrip("/"), safe="/")
         query = urllib.parse.urlencode(
-            {"dcPath": self.datacenter, "dsName": ds_name}
+            {"dcPath": self.datacenter, "dsName": ds_name},
+            quote_via=urllib.parse.quote,
         )
         return f"https://{self.esxi_host}:{self.esxi_port}/folder/{encoded_path}?{query}"
 
@@ -64,8 +66,19 @@ class ESXiDatastoreClient:
         headers = {"Authorization": self._auth_header}
         if extra_headers:
             headers.update(extra_headers)
-        req = urllib.request.Request(self.build_url(ds_name, rel_path), headers=headers)
-        return urllib.request.urlopen(req, context=self._ssl_ctx, timeout=self.timeout)
+        url = self.build_url(ds_name, rel_path)
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            return urllib.request.urlopen(req, context=self._ssl_ctx, timeout=self.timeout)
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"ESXi HTTP {exc.code} for {url}: {body or exc.reason}"
+            ) from exc
 
     def read_text(self, ds_name: str, rel_path: str) -> str:
         with self._open_request(ds_name, rel_path) as resp:
