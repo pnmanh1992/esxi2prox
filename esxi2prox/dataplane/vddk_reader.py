@@ -21,14 +21,18 @@ class _VixDiskLibConnectParams(ctypes.Structure):
     _fields_ = [
         ("vmxSpec", ctypes.c_char_p),
         ("serverName", ctypes.c_char_p),
+        ("thumbPrint", ctypes.c_char_p),
+        ("privateUse", ctypes.c_long),
         ("credType", ctypes.c_int),
         ("userName", ctypes.c_char_p),
         ("password", ctypes.c_char_p),
-        ("_creds_reserved", ctypes.c_void_p),  # union padding for sessionId.key
+        ("_creds_reserved", ctypes.c_void_p),
         ("port", ctypes.c_uint32),
         ("nfcHostPort", ctypes.c_uint32),
-        ("thumbPrint", ctypes.c_char_p),
-        ("_reserved", ctypes.c_uint8 * 128),
+        ("vimApiVer", ctypes.c_char_p),
+        ("reserved", ctypes.c_char * 8),
+        ("state", ctypes.c_void_p),
+        ("_spec_and_type", ctypes.c_uint8 * 128),
     ]
 
 
@@ -100,6 +104,12 @@ class VDDKReader:
         self._check_err(err, "VixDiskLib_InitEx")
 
         vmx_spec = f"moref={self.vm_moref}".encode("utf-8")
+        server_b = self.esxi_host.encode("utf-8")
+        thumb_b = self.thumbprint.encode("utf-8")
+        user_b = self.username.encode("utf-8")
+        pass_b = self.password.encode("utf-8")
+        snap_b = self.snapshot_moref.encode("utf-8")
+
         has_alloc = hasattr(self._lib, "VixDiskLib_AllocateConnectParams")
         if has_alloc:
             self._lib.VixDiskLib_AllocateConnectParams.restype = ctypes.POINTER(
@@ -113,18 +123,18 @@ class VDDKReader:
 
         try:
             params.vmxSpec = vmx_spec
-            params.serverName = self.esxi_host.encode("utf-8")
+            params.serverName = server_b
+            params.thumbPrint = thumb_b
             params.credType = 1  # VIXDISKLIB_CRED_UID
-            params.userName = self.username.encode("utf-8")
-            params.password = self.password.encode("utf-8")
+            params.userName = user_b
+            params.password = pass_b
             params.port = self.esxi_port
             params.nfcHostPort = 902
-            params.thumbPrint = self.thumbprint.encode("utf-8")
 
             err = self._lib.VixDiskLib_ConnectEx(
                 params_ptr,
                 ctypes.c_bool(True),
-                self.snapshot_moref.encode("utf-8"),
+                snap_b,
                 b"nbdssl",
                 ctypes.byref(self._conn),
             )
