@@ -166,10 +166,13 @@ def cmd_migrate(args: argparse.Namespace) -> int:
 
     def _on_progress(prog: TransferProgress) -> None:
         pct = (prog.bytes_transferred / prog.total_bytes * 100.0) if prog.total_bytes else 100.0
+        copied_str = _format_bytes(prog.bytes_transferred)
+        total_str = _format_bytes(prog.total_bytes)
         print(
-            f"[{prog.job_id}] disk={prog.disk_key} {pct:.1f}% "
-            f"({prog.completed_extents}/{prog.total_extents} extents, "
-            f"verified_offset={prog.last_verified_offset})"
+            f"[{prog.job_id}] disk={prog.disk_key} {pct:5.1f}% | "
+            f"{copied_str} / {total_str} "
+            f"(extents {prog.completed_extents}/{prog.total_extents})",
+            flush=True,
         )
 
     state = orch.run_migration(

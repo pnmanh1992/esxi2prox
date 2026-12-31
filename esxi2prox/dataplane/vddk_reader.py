@@ -23,6 +23,7 @@ class _VixDiskLibConnectParams(ctypes.Structure):
         ("port", ctypes.c_uint32),
         ("nfcHostPort", ctypes.c_uint32),
         ("thumbPrint", ctypes.c_char_p),
+        ("_reserved", ctypes.c_uint8 * 128),
     ]
 
 
@@ -63,14 +64,35 @@ class VDDKReader:
                 return cand
         raise FileNotFoundError("libvixDiskLib.so not found on Proxmox Data Plane node")
 
+    def _check_err(self, err: int, op: str) -> None:
+        if err == 0:
+            return
+        msg = f"code {err}"
+        if self._lib is not None and hasattr(self._lib, "VixDiskLib_GetErrorText"):
+            self._lib.VixDiskLib_GetErrorText.restype = ctypes.c_void_p
+            ptr = self._lib.VixDiskLib_GetErrorText(ctypes.c_uint64(err), None)
+            if ptr:
+                text = ctypes.cast(ptr, ctypes.c_char_p).value
+                if text:
+                    msg = f"{err}: {text.decode('utf-8', errors='replace')}"
+                if hasattr(self._lib, "VixDiskLib_FreeErrorText"):
+                    self._lib.VixDiskLib_FreeErrorText(ctypes.c_void_p(ptr))
+        raise RuntimeError(f"{op} failed ({msg})")
+
     def open(self, vmdk_path: str) -> None:
         lib_path = self._locate_lib()
         self._lib = ctypes.CDLL(str(lib_path))
+        for fn in (
+            "VixDiskLib_InitEx",
+            "VixDiskLib_ConnectEx",
+            "VixDiskLib_Open",
+            "VixDiskLib_Read",
+        ):
+            getattr(self._lib, fn).restype = ctypes.c_uint64
 
-        libdir_bytes = str(lib_path.parent).encode("utf-8")
-        err = self._lib.VixDiskLib_InitEx(7, 0, None, None, None, libdir_bytes, None)
-        if err != 0:
-            raise RuntimeError(f"VixDiskLib_InitEx failed with code {err}")
+        libdir_bytes = str(lib_path.parent.parent).encode("utf-8")
+        err = self._lib.VixDiskLib_InitEx(6, 0, None, None, None, libdir_bytes, None)
+        self._check_err(err, "VixDiskLib_InitEx")
 
         vmx_spec = f"moref={self.vm_moref}".encode("utf-8")
         params = _VixDiskLibConnectParams(
@@ -85,13 +107,12 @@ class VDDKReader:
         )
         err = self._lib.VixDiskLib_ConnectEx(
             ctypes.byref(params),
-            True,
+            ctypes.c_bool(True),
             self.snapshot_moref.encode("utf-8"),
             b"nbdssl",
             ctypes.byref(self._conn),
         )
-        if err != 0:
-            raise RuntimeError(f"VixDiskLib_ConnectEx failed with code {err}")
+        self._check_err(err, "VixDiskLib_ConnectEx")
 
         err = self._lib.VixDiskLib_Open(
             self._conn,
@@ -99,8 +120,7 @@ class VDDKReader:
             VIXDISKLIB_FLAG_OPEN_READ_ONLY,
             ctypes.byref(self._handle),
         )
-        if err != 0:
-            raise RuntimeError(f"VixDiskLib_Open({vmdk_path}) failed with code {err}")
+        self._check_err(err, f"VixDiskLib_Open({vmdk_path})")
 
     def read_extent(self, offset: int, length: int) -> bytes:
         if self._lib is None or not self._handle:
@@ -118,10 +138,7 @@ class VDDKReader:
             ctypes.c_uint64(num_sectors),
             buf,
         )
-        if err != 0:
-            raise RuntimeError(
-                f"VixDiskLib_Read(offset={offset}, len={length}) failed with code {err}"
-            )
+        self._check_err(err, f"VixDiskLib_Read(offset={offset}, len={length})")
         return bytes(buf)
 
     def close(self) -> None:
