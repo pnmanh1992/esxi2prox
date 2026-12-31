@@ -150,6 +150,21 @@ def _confirm_cleanup(plan: CleanupPlan) -> bool:
     return ans == "CONFIRM"
 
 
+def _confirm_cutover(state: MigrationJobState, is_powered_on_fn: object) -> bool:
+    print(f"\n[Phase 1 Complete] Pre-copy finished for {state.source_vm_name}.")
+    print("Please POWER OFF the source VM on ESXi before starting the final CBT cutoff.")
+    while True:
+        ans = input("Type 'yes' once the source VM is powered off (or 'no' to abort): ").strip().lower()
+        if ans == "no":
+            return False
+        if ans != "yes":
+            continue
+        if callable(is_powered_on_fn) and is_powered_on_fn():
+            print("WARNING: Source VM is still powered on! Power it off first to avoid missing final writes.")
+            continue
+        return True
+
+
 def cmd_preflight(args: argparse.Namespace) -> int:
     pve_creds = _collect_proxmox_creds(args)
     with WorkerManager(pve_creds) as wm:
@@ -177,24 +192,26 @@ def cmd_migrate(args: argparse.Namespace) -> int:
     orch = MigrationOrchestrator(esxi_creds=esxi_creds, proxmox_creds=pve_creds)
 
     start_time = time.monotonic()
-    disk_start_times: Dict[int, float] = {}
-    disk_start_bytes: Dict[int, int] = {}
-    completed_disks: set[int] = set()
+    phase_start_times: Dict[tuple[str, int], float] = {}
+    phase_start_bytes: Dict[tuple[str, int], int] = {}
+    completed_phases: set[tuple[str, int]] = set()
+    phase_totals: Dict[tuple[str, int], int] = {}
 
     def _on_progress(prog: TransferProgress) -> None:
+        key = (prog.job_id, prog.disk_key)
         now = time.monotonic()
-        if prog.disk_key not in disk_start_times:
-            disk_start_times[prog.disk_key] = now
-            disk_start_bytes[prog.disk_key] = prog.bytes_transferred
+        if key not in phase_start_times:
+            phase_start_times[key] = now
+            phase_start_bytes[key] = prog.bytes_transferred
 
-        elapsed = max(0.001, now - disk_start_times[prog.disk_key])
-        delta_bytes = max(0, prog.bytes_transferred - disk_start_bytes[prog.disk_key])
-        speed_bps = delta_bytes / elapsed
-        speed_mibs = speed_bps / (1024 * 1024)
+        elapsed = max(0.001, now - phase_start_times[key])
+        delta_bytes = max(0, prog.bytes_transferred - phase_start_bytes[key])
+        speed_mibs = (delta_bytes / elapsed) / (1024 * 1024)
 
         pct = (prog.bytes_transferred / prog.total_bytes * 100.0) if prog.total_bytes else 100.0
         copied_str = _format_bytes(prog.bytes_transferred)
         total_str = _format_bytes(prog.total_bytes)
+        phase_totals[key] = prog.bytes_transferred
 
         line = (
             f"\r\033[K[{prog.job_id}] disk={prog.disk_key} {pct:5.1f}% | "
@@ -202,8 +219,8 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             f"(extents {prog.completed_extents}/{prog.total_extents})"
         )
         print(line, end="", flush=True)
-        if prog.state == "completed" and prog.disk_key not in completed_disks:
-            completed_disks.add(prog.disk_key)
+        if prog.state == "completed" and key not in completed_phases:
+            completed_phases.add(key)
             print(flush=True)
 
     state = orch.run_migration(
@@ -212,12 +229,15 @@ def cmd_migrate(args: argparse.Namespace) -> int:
         target_vm_name=args.target_name,
         target_vmid=args.target_vmid,
         vddk_libdir=args.vddk_libdir,
+        warm_cutover=args.warm_cutover,
+        auto_cleanup_snapshot=not args.keep_snapshot,
         confirm_callback=None if args.yes else _confirm_migration,
+        cutover_confirm_callback=_confirm_cutover if args.warm_cutover else None,
         progress_callback=_on_progress,
     )
 
     total_elapsed = max(0.001, time.monotonic() - start_time)
-    total_bytes = sum(p.bytes_transferred for p in state.progress.values())
+    total_bytes = sum(phase_totals.values()) or sum(p.bytes_transferred for p in state.progress.values())
     total_mismatches = sum(p.checksum_mismatches for p in state.progress.values())
     avg_bps = total_bytes / total_elapsed
     avg_mibs = avg_bps / (1024 * 1024)
@@ -308,6 +328,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_mig.add_argument("--target-name", default=None, help="Target Proxmox VM name")
     p_mig.add_argument("--target-vmid", type=int, default=None, help="Target Proxmox VMID")
     p_mig.add_argument("--vddk-libdir", default=None)
+    p_mig.add_argument(
+        "--warm-cutover",
+        action="store_true",
+        help="3-phase live migration: pre-copy -> wait for source power-off -> CBT cutoff",
+    )
+    p_mig.add_argument(
+        "--keep-snapshot",
+        action="store_true",
+        help="Do not auto-delete migration snapshot on source ESXi after transfer",
+    )
     p_mig.add_argument("--yes", action="store_true", help="Skip migration confirmation prompt")
     p_mig.set_defaults(func=cmd_migrate)
 

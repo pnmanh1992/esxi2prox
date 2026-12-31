@@ -61,20 +61,27 @@ python migrate.py preflight \
 ```
 
 ### Bước 2: Chạy Migrate VM (hỗ trợ cả VM đang bật)
+
+**Chế độ Warm Cutover 3 pha (Khuyến nghị cho VM đang bật để không mất dữ liệu phát sinh):**
+1. Pha 1: Bật CBT, tạo snapshot 1, copy full disk qua VDDK khi VM vẫn chạy, tự động xóa snapshot 1.
+2. Pha 2: Tool tạm dừng chờ bạn tắt VM nguồn trên ESXi và gõ `yes`.
+3. Pha 3: Tạo snapshot 2, dùng CBT `QueryChangedDiskAreas` chỉ copy phần block thay đổi phát sinh trong Pha 1, tự động xóa snapshot 2 và hoàn tất VM trên Proxmox.
+
 ```bash
-python migrate.py migrate \
+python3 migrate.py migrate \
   --esxi-host 10.0.0.10 \
   --esxi-user root \
-  --esxi-password 'ESXI_PASS' \
   --pve-host 10.0.0.20 \
   --pve-user root@pam \
-  --pve-password 'PVE_PASS' \
   --pve-node pve \
   --pve-ssh-user root \
   --vm-name web01 \
   --target-storage local-lvm \
-  --target-name web01-pve
+  --target-name web01-pve \
+  --warm-cutover
 ```
+
+*(Mặc định sau khi copy xong, tool **tự động xóa snapshot migration** trên ESXi; thêm `--keep-snapshot` nếu muốn giữ lại. Bỏ `--warm-cutover` nếu VM đã tắt sẵn và chỉ cần copy 1 lần.)*
 Tùy chọn bổ sung:
 - Bỏ `--esxi-password` và `--pve-password` nếu muốn nhập mật khẩu tương tác (hoặc đặt biến môi trường `ESXI_PASSWORD`, `PVE_PASSWORD`).
 - `--target-vmid 120`: Chỉ định VMID đích trên Proxmox.

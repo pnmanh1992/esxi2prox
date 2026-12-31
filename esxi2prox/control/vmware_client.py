@@ -175,6 +175,22 @@ class VMwareClient:
     def get_vm_moref(self, vm: Any) -> str:
         return str(vm._moId)
 
+    def is_vm_powered_on(self, vm: Any) -> bool:
+        from pyVmomi import vim
+
+        return vm.runtime.powerState == vim.VirtualMachine.PowerState.poweredOn
+
+    def ensure_cbt_enabled(self, vm: Any) -> bool:
+        """Enable Changed Block Tracking (CBT) on the VM if not already enabled."""
+        if getattr(vm.config, "changeTrackingEnabled", False):
+            return False
+        from pyVmomi import vim
+
+        spec = vim.vm.ConfigSpec(changeTrackingEnabled=True)
+        task = vm.ReconfigVM_Task(spec)
+        self._wait_for_task(task)
+        return True
+
     def list_disks(self, vm: Any) -> List[VMwareDiskInfo]:
         from pyVmomi import vim
 

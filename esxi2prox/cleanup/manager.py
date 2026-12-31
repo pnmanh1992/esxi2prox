@@ -78,6 +78,8 @@ class CleanupManager:
                     JobStatus.PREFLIGHT.value,
                     JobStatus.SNAPSHOT_CREATED.value,
                     JobStatus.TRANSFERRING.value,
+                    JobStatus.WAITING_CUTOVER.value,
+                    JobStatus.CUTOVER_TRANSFERRING.value,
                 ):
                     try:
                         updated = datetime.fromisoformat(m.updated_at)

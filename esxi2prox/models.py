@@ -24,6 +24,8 @@ class JobStatus(str, Enum):
     PREFLIGHT = "preflight"
     SNAPSHOT_CREATED = "snapshot_created"
     TRANSFERRING = "transferring"
+    WAITING_CUTOVER = "waiting_cutover"
+    CUTOVER_TRANSFERRING = "cutover_transferring"
     FINALIZING = "finalizing"
     COMPLETED = "completed"
     FAILED = "failed"
