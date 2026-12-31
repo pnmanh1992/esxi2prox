@@ -65,6 +65,44 @@ class NfcLeaseSession:
             pass
 
 
+def _ensure_ssl_wrap_socket() -> None:
+    """Compatibility shim for older apt-packaged pyVmomi on Python 3.12+."""
+    if hasattr(ssl, "wrap_socket"):
+        return
+
+    def _wrap_socket(
+        sock: socket.socket,
+        keyfile: Optional[str] = None,
+        certfile: Optional[str] = None,
+        server_side: bool = False,
+        cert_reqs: int = ssl.CERT_NONE,
+        ssl_version: int = ssl.PROTOCOL_TLS_CLIENT,
+        ca_certs: Optional[str] = None,
+        do_handshake_on_connect: bool = True,
+        suppress_ragged_eofs: bool = True,
+        ciphers: Optional[str] = None,
+    ) -> ssl.SSLSocket:
+        ctx = ssl.SSLContext(
+            ssl.PROTOCOL_TLS_SERVER if server_side else ssl.PROTOCOL_TLS_CLIENT
+        )
+        ctx.check_hostname = False
+        ctx.verify_mode = cert_reqs
+        if certfile:
+            ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+        if ca_certs:
+            ctx.load_verify_locations(cafile=ca_certs)
+        if ciphers:
+            ctx.set_ciphers(ciphers)
+        return ctx.wrap_socket(
+            sock,
+            server_side=server_side,
+            do_handshake_on_connect=do_handshake_on_connect,
+            suppress_ragged_eofs=suppress_ragged_eofs,
+        )
+
+    ssl.wrap_socket = _wrap_socket  # type: ignore[attr-defined]
+
+
 class VMwareClient:
     """Orchestrates VMware API calls from the Ubuntu Control Plane."""
 
@@ -73,6 +111,7 @@ class VMwareClient:
         self._si: Any = None
 
     def connect(self) -> None:
+        _ensure_ssl_wrap_socket()
         from pyVim.connect import SmartConnect
         from pyVmomi import vim  # noqa: F401
 
