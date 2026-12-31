@@ -13,7 +13,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import sys
+import threading
 from typing import Any, Dict, List, Optional
 
 from esxi2prox.dataplane.proxmox_writer import ProxmoxStorageWriter
@@ -70,8 +72,10 @@ def transfer_disk(
     writer: ProxmoxStorageWriter,
     checkpoints: CheckpointStore,
     resume: bool = True,
+    readback_verify: bool = False,
+    sync_batch: int = 8,
 ) -> TransferProgress:
-    """Stream all extents for a single disk directly from ESXi to Proxmox."""
+    """Stream all extents for a single disk directly from ESXi to Proxmox with read/write pipelining."""
     ckpt = (
         checkpoints.load(job_id, spec.disk_key)
         if resume
@@ -83,14 +87,35 @@ def transfer_disk(
     total_extents = len(spec.extents)
     total_bytes = sum(e.length for e in spec.extents)
 
-    reader.open(spec.vmdk_path)
-    try:
-        with writer:
-            for idx, extent in enumerate(spec.extents):
-                validate_extent_bounds(extent.offset, extent.length, spec.size_bytes)
-                if idx in completed_set:
-                    continue
+    pending = [
+        (idx, extent)
+        for idx, extent in enumerate(spec.extents)
+        if idx not in completed_set
+    ]
+    for _idx, extent in pending:
+        validate_extent_bounds(extent.offset, extent.length, spec.size_bytes)
 
+    if not pending:
+        return TransferProgress(
+            job_id=job_id,
+            disk_key=spec.disk_key,
+            bytes_transferred=bytes_transferred,
+            total_bytes=total_bytes,
+            completed_extents=len(completed_set),
+            total_extents=total_extents,
+            last_verified_offset=last_verified_offset,
+            state="completed",
+        )
+
+    read_q: "queue.Queue[Any]" = queue.Queue(maxsize=2)
+    stop_event = threading.Event()
+    sentinel = object()
+
+    def _reader_loop() -> None:
+        try:
+            for idx, extent in pending:
+                if stop_event.is_set():
+                    break
                 data = reader.read_extent(extent.offset, extent.length)
                 if len(data) != extent.length:
                     raise IOError(
@@ -101,37 +126,70 @@ def transfer_disk(
                     raise IOError(
                         f"Source checksum mismatch at offset {extent.offset}"
                     )
+                read_q.put((idx, extent, data, digest))
+        except BaseException as exc:
+            read_q.put(exc)
+        finally:
+            read_q.put(sentinel)
 
-                writer.write_and_verify(extent.offset, data, expected_sha256=digest)
+    reader.open(spec.vmdk_path)
+    try:
+        with writer:
+            t = threading.Thread(target=_reader_loop, daemon=True)
+            t.start()
+            processed = 0
+            total_pending = len(pending)
+            while True:
+                item = read_q.get()
+                if item is sentinel:
+                    break
+                if isinstance(item, BaseException):
+                    stop_event.set()
+                    raise item
+
+                idx, extent, data, digest = item
+                processed += 1
+                is_batch_edge = (processed % sync_batch == 0) or (processed == total_pending)
+
+                writer.write_and_verify(
+                    extent.offset,
+                    data,
+                    expected_sha256=digest,
+                    do_fsync=is_batch_edge,
+                    readback=readback_verify,
+                )
 
                 completed_set.add(idx)
                 bytes_transferred += extent.length
                 last_verified_offset = max(
                     last_verified_offset, extent.offset + extent.length
                 )
-                checkpoints.save(
-                    job_id,
-                    spec.disk_key,
-                    {
-                        "completed_indices": sorted(completed_set),
-                        "last_verified_offset": last_verified_offset,
-                        "bytes_transferred": bytes_transferred,
-                        "updated_at": utc_now_iso(),
-                    },
-                )
 
-                prog = TransferProgress(
-                    job_id=job_id,
-                    disk_key=spec.disk_key,
-                    bytes_transferred=bytes_transferred,
-                    total_bytes=total_bytes,
-                    completed_extents=len(completed_set),
-                    total_extents=total_extents,
-                    last_verified_offset=last_verified_offset,
-                    state="completed" if len(completed_set) == total_extents else "running",
-                )
-                _emit("progress", prog.to_dict())
+                if is_batch_edge:
+                    checkpoints.save(
+                        job_id,
+                        spec.disk_key,
+                        {
+                            "completed_indices": sorted(completed_set),
+                            "last_verified_offset": last_verified_offset,
+                            "bytes_transferred": bytes_transferred,
+                            "updated_at": utc_now_iso(),
+                        },
+                    )
+                    prog = TransferProgress(
+                        job_id=job_id,
+                        disk_key=spec.disk_key,
+                        bytes_transferred=bytes_transferred,
+                        total_bytes=total_bytes,
+                        completed_extents=len(completed_set),
+                        total_extents=total_extents,
+                        last_verified_offset=last_verified_offset,
+                        state="completed" if len(completed_set) == total_extents else "running",
+                    )
+                    _emit("progress", prog.to_dict())
+            t.join()
     finally:
+        stop_event.set()
         reader.close()
 
     return TransferProgress(
@@ -182,7 +240,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                     volume_id=spec.target_volume_id,
                     device_path=spec.target_device_path,
                 )
-                transfer_disk(job_id, spec, reader, writer, checkpoints, resume=resume)
+                transfer_disk(
+                    job_id,
+                    spec,
+                    reader,
+                    writer,
+                    checkpoints,
+                    resume=resume,
+                    readback_verify=bool(cfg.get("readback_verify", False)),
+                )
             elif spec.backend == TransferBackend.HTTP_NFC:
                 from esxi2prox.dataplane.nfc_reader import HttpNfcReader
 
@@ -196,7 +262,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                     volume_id=spec.target_volume_id,
                     device_path=spec.target_device_path,
                 )
-                transfer_disk(job_id, spec, reader, writer, checkpoints, resume=resume)
+                transfer_disk(
+                    job_id,
+                    spec,
+                    reader,
+                    writer,
+                    checkpoints,
+                    resume=resume,
+                    readback_verify=bool(cfg.get("readback_verify", False)),
+                )
             elif spec.backend == TransferBackend.ESXI_DATASTORE:
                 from esxi2prox.dataplane.datastore_reader import (
                     DatastoreFlatReader,
@@ -222,7 +296,15 @@ def main(argv: Optional[List[str]] = None) -> int:
                         volume_id=spec.target_volume_id,
                         device_path=spec.target_device_path,
                     )
-                    transfer_disk(job_id, spec, reader, writer, checkpoints, resume=resume)
+                    transfer_disk(
+                    job_id,
+                    spec,
+                    reader,
+                    writer,
+                    checkpoints,
+                    resume=resume,
+                    readback_verify=bool(cfg.get("readback_verify", False)),
+                )
                 else:
                     target_dev = spec.target_device_path or ProxmoxStorageWriter.resolve_volume_path(
                         spec.target_volume_id

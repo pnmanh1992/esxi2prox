@@ -43,7 +43,12 @@ class ProxmoxStorageWriter:
         self._fd = os.open(self.device_path, flags)
 
     def write_and_verify(
-        self, offset: int, data: bytes, expected_sha256: Optional[str] = None
+        self,
+        offset: int,
+        data: bytes,
+        expected_sha256: Optional[str] = None,
+        do_fsync: bool = True,
+        readback: bool = True,
     ) -> str:
         if self._fd is None:
             raise RuntimeError("ProxmoxStorageWriter is not open")
@@ -60,21 +65,25 @@ class ProxmoxStorageWriter:
                 raise OSError(f"Short pwrite at offset {offset + written}")
             written += n
 
-        os.fsync(self._fd)
+        if do_fsync:
+            os.fsync(self._fd)
+
+        if not readback:
+            return source_hash
 
         # Read-back verification to guarantee written block integrity
-        readback = bytearray()
+        readback_buf = bytearray()
         remaining = len(data)
         pos = offset
         while remaining > 0:
             chunk = os.pread(self._fd, remaining, pos)
             if not chunk:
                 raise OSError(f"Unexpected EOF during read-back verify at {pos}")
-            readback.extend(chunk)
+            readback_buf.extend(chunk)
             pos += len(chunk)
             remaining -= len(chunk)
 
-        actual_hash = hashlib.sha256(readback).hexdigest()
+        actual_hash = hashlib.sha256(readback_buf).hexdigest()
         if actual_hash != source_hash:
             raise IOError(
                 f"Integrity mismatch at offset={offset} len={len(data)}: "
@@ -84,8 +93,11 @@ class ProxmoxStorageWriter:
 
     def close(self) -> None:
         if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
+            try:
+                os.fsync(self._fd)
+            finally:
+                os.close(self._fd)
+                self._fd = None
 
     def __enter__(self) -> "ProxmoxStorageWriter":
         self.open()

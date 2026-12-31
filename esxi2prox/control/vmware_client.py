@@ -237,7 +237,7 @@ class VMwareClient:
         disk_key: int,
         size_bytes: int,
         previous_change_id: Optional[str] = None,
-        chunk_size: int = 4 * 1024 * 1024,
+        chunk_size: int = 16 * 1024 * 1024,
     ) -> tuple[TransferMode, List[DiskExtent], Optional[str]]:
         """Query CBT changed areas or fall back to full-disk chunked extents."""
         snap_obj = self._find_snapshot_by_moref(vm, snapshot_moref)

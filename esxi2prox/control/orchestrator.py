@@ -93,9 +93,16 @@ class MigrationOrchestrator:
                             spec.vmdk_path = snap_paths[spec.disk_key]
             self.state_store.save(state)
 
+        last_save = [0.0]
+
         def _on_prog(prog: TransferProgress) -> None:
+            import time
+
             state.progress[prog.disk_key] = prog
-            self.state_store.save(state)
+            now = time.monotonic()
+            if prog.state == "completed" or (now - last_save[0]) >= 5.0:
+                self.state_store.save(state)
+                last_save[0] = now
             if nfc_lease is not None and prog.total_bytes > 0:
                 pct = int((prog.bytes_transferred * 99) // prog.total_bytes)
                 nfc_lease.keepalive(pct)
