@@ -141,9 +141,14 @@ class WorkerManager:
             "disks": [d.to_dict() for d in disks],
         }
 
-        stdin, stdout, stderr = ssh.exec_command(
-            "python3 -m esxi2prox.dataplane.worker --stdin-config"
-        )
+        use_vddk = any(d.backend.value == "vddk" for d in disks)
+        if use_vddk:
+            lib_dir = f"{vddk_libdir.rstrip('/')}/lib64" if vddk_libdir else "/usr/lib/vmware-vix-disklib/lib64"
+            cmd = f"LD_LIBRARY_PATH={lib_dir} python3 -m esxi2prox.dataplane.worker --stdin-config"
+        else:
+            cmd = "python3 -m esxi2prox.dataplane.worker --stdin-config"
+
+        stdin, stdout, stderr = ssh.exec_command(cmd)
         stdin.write(json.dumps(payload))
         stdin.channel.shutdown_write()
 

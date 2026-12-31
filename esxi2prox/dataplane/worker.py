@@ -16,14 +16,6 @@ from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional
 
-from esxi2prox.dataplane.datastore_reader import (
-    DatastoreFlatReader,
-    ESXiDatastoreClient,
-    convert_snapshot_chain_to_proxmox,
-    parse_datastore_path,
-    resolve_vmdk_chain,
-)
-from esxi2prox.dataplane.nfc_reader import HttpNfcReader
 from esxi2prox.dataplane.proxmox_writer import ProxmoxStorageWriter
 from esxi2prox.dataplane.vddk_reader import SECTOR_SIZE, VDDKReader
 from esxi2prox.models import DiskMigrationSpec, TransferBackend, TransferProgress, utc_now_iso
@@ -192,6 +184,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 transfer_disk(job_id, spec, reader, writer, checkpoints, resume=resume)
             elif spec.backend == TransferBackend.HTTP_NFC:
+                from esxi2prox.dataplane.nfc_reader import HttpNfcReader
+
                 if not spec.nfc_url:
                     raise ValueError(f"Missing nfc_url for http_nfc transfer on disk {spec.disk_key}")
                 reader = HttpNfcReader(
@@ -204,6 +198,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 )
                 transfer_disk(job_id, spec, reader, writer, checkpoints, resume=resume)
             elif spec.backend == TransferBackend.ESXI_DATASTORE:
+                from esxi2prox.dataplane.datastore_reader import (
+                    DatastoreFlatReader,
+                    ESXiDatastoreClient,
+                    convert_snapshot_chain_to_proxmox,
+                    resolve_vmdk_chain,
+                )
+
                 ds_client = ESXiDatastoreClient(
                     esxi_host=esxi["host"],
                     esxi_port=int(esxi.get("port", 443)),

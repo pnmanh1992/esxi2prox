@@ -96,24 +96,38 @@ class VDDKReader:
         self._check_err(err, "VixDiskLib_InitEx")
 
         vmx_spec = f"moref={self.vm_moref}".encode("utf-8")
-        params = _VixDiskLibConnectParams(
-            vmxSpec=vmx_spec,
-            serverName=self.esxi_host.encode("utf-8"),
-            credType=1,  # VIXDISKLIB_CRED_UID
-            userName=self.username.encode("utf-8"),
-            password=self.password.encode("utf-8"),
-            port=self.esxi_port,
-            nfcHostPort=902,
-            thumbPrint=self.thumbprint.encode("utf-8"),
-        )
-        err = self._lib.VixDiskLib_ConnectEx(
-            ctypes.byref(params),
-            ctypes.c_bool(True),
-            self.snapshot_moref.encode("utf-8"),
-            b"nbdssl",
-            ctypes.byref(self._conn),
-        )
-        self._check_err(err, "VixDiskLib_ConnectEx")
+        has_alloc = hasattr(self._lib, "VixDiskLib_AllocateConnectParams")
+        if has_alloc:
+            self._lib.VixDiskLib_AllocateConnectParams.restype = ctypes.POINTER(
+                _VixDiskLibConnectParams
+            )
+            params_ptr = self._lib.VixDiskLib_AllocateConnectParams()
+            params = params_ptr.contents
+        else:
+            params = _VixDiskLibConnectParams()
+            params_ptr = ctypes.pointer(params)
+
+        try:
+            params.vmxSpec = vmx_spec
+            params.serverName = self.esxi_host.encode("utf-8")
+            params.credType = 1  # VIXDISKLIB_CRED_UID
+            params.userName = self.username.encode("utf-8")
+            params.password = self.password.encode("utf-8")
+            params.port = self.esxi_port
+            params.nfcHostPort = 902
+            params.thumbPrint = self.thumbprint.encode("utf-8")
+
+            err = self._lib.VixDiskLib_ConnectEx(
+                params_ptr,
+                ctypes.c_bool(True),
+                self.snapshot_moref.encode("utf-8"),
+                b"nbdssl",
+                ctypes.byref(self._conn),
+            )
+            self._check_err(err, "VixDiskLib_ConnectEx")
+        finally:
+            if has_alloc and hasattr(self._lib, "VixDiskLib_FreeConnectParams"):
+                self._lib.VixDiskLib_FreeConnectParams(params_ptr)
 
         err = self._lib.VixDiskLib_Open(
             self._conn,
