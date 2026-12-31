@@ -19,12 +19,18 @@ class ProxmoxStorageWriter:
     @staticmethod
     def resolve_volume_path(volume_id: str) -> str:
         """Resolve a Proxmox volume ID (e.g. local-lvm:vm-100-disk-0) via pvesm path."""
+        clean_env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
         proc = subprocess.run(
             ["pvesm", "path", volume_id],
             capture_output=True,
             text=True,
-            check=True,
+            env=clean_env,
         )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"pvesm path {volume_id} failed (rc={proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
         path = proc.stdout.strip()
         if not path:
             raise RuntimeError(f"pvesm path returned empty path for {volume_id}")
