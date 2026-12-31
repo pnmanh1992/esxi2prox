@@ -15,6 +15,13 @@ from pathlib import Path
 import sys
 from typing import Any, Dict, List, Optional
 
+from esxi2prox.dataplane.datastore_reader import (
+    DatastoreFlatReader,
+    ESXiDatastoreClient,
+    convert_snapshot_chain_to_proxmox,
+    parse_datastore_path,
+    resolve_vmdk_chain,
+)
 from esxi2prox.dataplane.nfc_reader import HttpNfcReader
 from esxi2prox.dataplane.proxmox_writer import ProxmoxStorageWriter
 from esxi2prox.dataplane.vddk_reader import SECTOR_SIZE, VDDKReader
@@ -177,18 +184,64 @@ def main(argv: Optional[List[str]] = None) -> int:
                     snapshot_moref=cfg["snapshot_moref"],
                     vddk_libdir=cfg.get("vddk_libdir"),
                 )
-            else:
+                writer = ProxmoxStorageWriter(
+                    volume_id=spec.target_volume_id,
+                    device_path=spec.target_device_path,
+                )
+                transfer_disk(job_id, spec, reader, writer, checkpoints, resume=resume)
+            elif spec.backend == TransferBackend.HTTP_NFC:
                 if not spec.nfc_url:
                     raise ValueError(f"Missing nfc_url for http_nfc transfer on disk {spec.disk_key}")
                 reader = HttpNfcReader(
                     nfc_url=spec.nfc_url,
                     thumbprint=esxi.get("thumbprint"),
                 )
-            writer = ProxmoxStorageWriter(
-                volume_id=spec.target_volume_id,
-                device_path=spec.target_device_path,
-            )
-            transfer_disk(job_id, spec, reader, writer, checkpoints, resume=resume)
+                writer = ProxmoxStorageWriter(
+                    volume_id=spec.target_volume_id,
+                    device_path=spec.target_device_path,
+                )
+                transfer_disk(job_id, spec, reader, writer, checkpoints, resume=resume)
+            elif spec.backend == TransferBackend.ESXI_DATASTORE:
+                ds_client = ESXiDatastoreClient(
+                    esxi_host=esxi["host"],
+                    esxi_port=int(esxi.get("port", 443)),
+                    username=esxi["username"],
+                    password=esxi["password"],
+                )
+                chain = resolve_vmdk_chain(ds_client, spec.vmdk_path)
+                if len(chain) == 1 and len(chain[0][3]) == 1 and chain[0][3][0][0] in ("VMFS", "FLAT"):
+                    ds_name, rel_path, _p, extents = chain[0]
+                    import os as _os
+                    base_dir = _os.path.dirname(rel_path)
+                    flat_rel = f"{base_dir}/{extents[0][1]}".lstrip("/") if base_dir else extents[0][1]
+                    reader = DatastoreFlatReader(ds_client, ds_name, flat_rel)
+                    writer = ProxmoxStorageWriter(
+                        volume_id=spec.target_volume_id,
+                        device_path=spec.target_device_path,
+                    )
+                    transfer_disk(job_id, spec, reader, writer, checkpoints, resume=resume)
+                else:
+                    target_dev = spec.target_device_path or ProxmoxStorageWriter.resolve_volume_path(
+                        spec.target_volume_id
+                    )
+                    convert_snapshot_chain_to_proxmox(
+                        client=ds_client,
+                        job_id=job_id,
+                        disk_key=spec.disk_key,
+                        top_vmdk_path=spec.vmdk_path,
+                        target_device_path=target_dev,
+                    )
+                    prog = TransferProgress(
+                        job_id=job_id,
+                        disk_key=spec.disk_key,
+                        bytes_transferred=spec.size_bytes,
+                        total_bytes=spec.size_bytes,
+                        completed_extents=len(spec.extents),
+                        total_extents=len(spec.extents),
+                        last_verified_offset=spec.size_bytes,
+                        state="completed",
+                    )
+                    _emit("progress", prog.to_dict())
         return 0
     except Exception as exc:
         print(json.dumps({"type": "error", "message": str(exc)}), flush=True)

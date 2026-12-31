@@ -291,16 +291,33 @@ class VMwareClient:
             task = vm.ConsolidateVMDisks_Task()
             self._wait_for_task(task)
 
-    def open_snapshot_nfc_lease(self, vm: Any, snapshot_moref: str) -> "NfcLeaseSession":
-        """Open an HttpNfcLease on a VM snapshot (works even when the VM is powered on)."""
-        from pyVmomi import vim
+    def get_snapshot_disk_paths(self, vm: Any, snapshot_moref: str) -> Dict[int, str]:
+        """Return frozen VMDK datastore paths for each disk at the given snapshot."""
+        snap_obj = self._find_snapshot_by_moref(vm, snapshot_moref)
+        if snap_obj is None:
+            raise LookupError(f"Snapshot {snapshot_moref} not found on VM {vm.name}")
+        paths: Dict[int, str] = {}
+        for dev in snap_obj.config.hardware.device:
+            backing = getattr(dev, "backing", None)
+            file_name = getattr(backing, "fileName", None)
+            if file_name and getattr(dev, "key", None) is not None:
+                paths[int(dev.key)] = str(file_name)
+        return paths
+
+    def open_snapshot_nfc_lease(self, vm: Any, snapshot_moref: str) -> Optional["NfcLeaseSession"]:
+        """Open an HttpNfcLease on a VM snapshot; returns None if ESXi reports NotSupported."""
+        from pyVmomi import vim, vmodl
         import time
 
         snap_obj = self._find_snapshot_by_moref(vm, snapshot_moref)
         if snap_obj is None:
             raise LookupError(f"Snapshot {snapshot_moref} not found on VM {vm.name}")
 
-        lease = snap_obj.ExportSnapshot()
+        try:
+            lease = snap_obj.ExportSnapshot()
+        except vmodl.fault.NotSupported:
+            return None
+
         while lease.state == vim.HttpNfcLease.State.initializing:
             time.sleep(0.5)
         if lease.state == vim.HttpNfcLease.State.error:

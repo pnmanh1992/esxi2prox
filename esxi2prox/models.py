@@ -38,6 +38,7 @@ class TransferMode(str, Enum):
 class TransferBackend(str, Enum):
     VDDK = "vddk"
     HTTP_NFC = "http_nfc"
+    ESXI_DATASTORE = "esxi_datastore"
 
 
 @dataclass

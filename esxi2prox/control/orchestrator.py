@@ -202,13 +202,22 @@ class MigrationOrchestrator:
                 nfc_lease = None
                 if backend == TransferBackend.HTTP_NFC:
                     nfc_lease = vmw.open_snapshot_nfc_lease(vm, snap.moref)
-                    for spec in state.disks:
-                        spec.nfc_url = nfc_lease.url_for_disk(spec.disk_key)
-                        if not spec.nfc_url:
-                            nfc_lease.abort()
-                            raise RuntimeError(
-                                f"Could not resolve HttpNfcLease URL for disk {spec.disk_key}"
-                            )
+                    if nfc_lease is not None:
+                        for spec in state.disks:
+                            spec.nfc_url = nfc_lease.url_for_disk(spec.disk_key)
+                            if not spec.nfc_url:
+                                nfc_lease.abort()
+                                raise RuntimeError(
+                                    f"Could not resolve HttpNfcLease URL for disk {spec.disk_key}"
+                                )
+                    else:
+                        # Standalone ESXi may report NotSupported on ExportSnapshot();
+                        # fall back to direct /folder/ HTTPS datastore streaming of the frozen snapshot chain.
+                        snap_paths = vmw.get_snapshot_disk_paths(vm, snap.moref)
+                        for spec in state.disks:
+                            spec.backend = TransferBackend.ESXI_DATASTORE
+                            if spec.disk_key in snap_paths:
+                                spec.vmdk_path = snap_paths[spec.disk_key]
                     self.state_store.save(state)
 
                 def _on_prog(prog: TransferProgress) -> None:
